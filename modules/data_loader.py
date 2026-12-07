@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +30,7 @@ def init_session_state() -> None:
         "column_mapping": DEFAULT_COLUMN_MAPPING.copy(),
         "mapping_confirmed": False,
         "uploader_key": 0,
+        "dataset_version": 0,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -114,27 +116,35 @@ def load_dataset_from_bytes(
         last_error: Exception | None = None
         for encoding in encodings:
             try:
-                text_sample = file_bytes[:8192].decode(encoding, errors="strict")
-                delimiter = _detect_csv_delimiter(text_sample)
-                buffer = io.BytesIO(file_bytes)
+                decoded_text = file_bytes.decode(encoding, errors="strict")
+                delimiter = _detect_csv_delimiter(decoded_text[:8192])
+                buffer = io.StringIO(decoded_text)
                 df = pd.read_csv(
                     buffer,
-                    encoding=encoding,
                     sep=delimiter,
                     low_memory=False,
                 )
+                if len(df.columns) == 0 or df.empty:
+                    raise ValueError("File CSV tidak memiliki baris data atau header kolom.")
                 return _sanitize_column_names(df)
             except UnicodeDecodeError as exc:
                 last_error = exc
                 continue
             except pd.errors.EmptyDataError as exc:
                 raise ValueError("File CSV tidak memiliki data atau header kolom.") from exc
+            except ValueError:
+                raise
             except Exception as exc:
                 last_error = exc
                 try:
-                    buffer = io.BytesIO(file_bytes)
-                    df = pd.read_csv(buffer, encoding=encoding, low_memory=False)
+                    decoded_text = file_bytes.decode(encoding, errors="strict")
+                    buffer = io.StringIO(decoded_text)
+                    df = pd.read_csv(buffer, low_memory=False)
+                    if len(df.columns) == 0 or df.empty:
+                        raise ValueError("File CSV tidak memiliki baris data atau header kolom.")
                     return _sanitize_column_names(df)
+                except ValueError:
+                    raise
                 except Exception as fallback_exc:
                     last_error = fallback_exc
                     continue
@@ -146,8 +156,8 @@ def load_dataset_from_bytes(
         buffer = io.BytesIO(file_bytes)
         target_sheet = sheet_name if sheet_name is not None else 0
         df = pd.read_excel(buffer, sheet_name=target_sheet, engine=engine)
-        if df.empty and len(df.columns) == 0:
-            raise ValueError("Sheet Excel yang dipilih kosong.")
+        if df.empty or len(df.columns) == 0:
+            raise ValueError("Sheet Excel yang dipilih tidak memiliki baris data atau kolom.")
         return _sanitize_column_names(df)
     except ValueError:
         raise
@@ -182,6 +192,12 @@ def auto_detect_columns(df: pd.DataFrame) -> dict[str, Any]:
         "ulasan_teks",
         "isi_ulasan",
         "body",
+        "feedback",
+        "opini",
+        "pesan",
+        "kalimat",
+        "deskripsi",
+        "isi",
     )
     rating_keywords = (
         "score",
@@ -191,6 +207,7 @@ def auto_detect_columns(df: pd.DataFrame) -> dict[str, Any]:
         "stars",
         "nilai",
         "skor",
+        "rate",
     )
     date_keywords = (
         "at",
@@ -227,7 +244,7 @@ def auto_detect_columns(df: pd.DataFrame) -> dict[str, Any]:
                     if parsed_dates.notna().mean() >= 0.8:
                         continue
                     avg_len = float(sample.str.len().mean())
-                    if avg_len > 20.0 and avg_len > best_avg_len:
+                    if avg_len >= 3.0 and avg_len > best_avg_len:
                         best_avg_len = avg_len
                         text_col = col
 
@@ -248,6 +265,11 @@ def auto_detect_columns(df: pd.DataFrame) -> dict[str, Any]:
             if orig_name in {text_col, rating_col}:
                 continue
             if low_name == kw or kw in low_name:
+                if pd.api.types.is_datetime64_any_dtype(df[orig_name]):
+                    date_col = orig_name
+                    break
+                if pd.api.types.is_numeric_dtype(df[orig_name]):
+                    continue
                 sample = df[orig_name].dropna().astype(str).head(50)
                 if not sample.empty:
                     parsed = pd.to_datetime(sample, errors="coerce", format="mixed")
@@ -285,10 +307,15 @@ def save_uploaded_dataset_to_session(
     ext = Path(filename).suffix.lower().lstrip(".")
 
     detected = auto_detect_columns(df)
+    next_version = int(st.session_state.get("dataset_version", 0)) + 1
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
 
     st.session_state["raw_df"] = df
+    st.session_state["dataset_version"] = next_version
     st.session_state["dataset_meta"] = {
         "filename": filename,
+        "file_hash": file_hash,
+        "dataset_version": next_version,
         "file_size_bytes": len(file_bytes),
         "file_size_label": format_file_size(len(file_bytes)),
         "file_type": ext.upper(),
@@ -385,11 +412,17 @@ def compute_dataset_quality(df: pd.DataFrame, text_col: str | None = None) -> di
 
 
 def validate_column_mapping(df: pd.DataFrame, text_col: str | None) -> tuple[bool, str]:
-    """Memvalidasi bahwa kolom teks ulasan telah dipilih dan tersedia di dataset."""
+    """Memvalidasi bahwa dataset memiliki data dan kolom teks ulasan yang valid."""
+    if df.empty or len(df.columns) == 0:
+        return False, "Dataset aktif kosong atau tidak memiliki kolom yang dapat dianalisis."
     if not text_col:
         return False, "Kolom teks ulasan belum dipilih atau belum teridentifikasi."
     if text_col not in df.columns:
         return False, f"Kolom '{text_col}' tidak ditemukan dalam dataset aktif."
+    series = df[text_col]
+    non_empty_mask = series.notna() & series.astype(str).str.strip().ne("")
+    if int(non_empty_mask.sum()) == 0:
+        return False, f"Kolom '{text_col}' tidak memiliki teks ulasan yang terisi (seluruh baris kosong)."
     return True, "Pemetaan kolom valid."
 
 

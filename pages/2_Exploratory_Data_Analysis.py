@@ -41,10 +41,17 @@ if not has_active_dataset():
     st.stop()
 
 raw_df = get_active_dataset()
+meta = st.session_state.get("dataset_meta") or {}
 mapping = get_column_mapping()
 text_col: str | None = mapping.get("text_col")
 rating_col: str | None = mapping.get("rating_col")
 date_col: str | None = mapping.get("date_col")
+
+st.caption(
+    f"Dataset aktif: **{meta.get('filename', '-')}** "
+    f"({raw_df.shape[0]:,} baris × {raw_df.shape[1]:,} kolom)"
+    + (f" • Sheet: **{meta.get('sheet_name')}**" if meta.get("sheet_name") else "")
+)
 
 is_valid_map, map_msg = validate_column_mapping(raw_df, text_col)
 if not is_valid_map:
@@ -163,6 +170,12 @@ if date_col and date_col in work_df.columns:
         st.plotly_chart(
             build_time_trend_chart(time_res["trend_df"], time_res["trend_x_label"]),
             width="stretch",
+        )
+    else:
+        st.markdown('<div class="section-heading">Analisis Data Waktu per Tahun</div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="soco-notice">Analisis waktu belum dapat dilakukan karena kolom tanggal <strong>{date_col}</strong> tidak memiliki format tanggal yang valid.</div>',
+            unsafe_allow_html=True,
         )
 
 # ---------------------------------------------------------------------------

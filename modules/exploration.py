@@ -54,11 +54,18 @@ def prepare_eda_dataframe(
     )
 
     if date_col and date_col in work.columns:
-        work["_eda_parsed_date"] = pd.to_datetime(
-            work[date_col],
-            errors="coerce",
-            format="mixed",
-        )
+        date_series = work[date_col]
+        if pd.api.types.is_datetime64_any_dtype(date_series):
+            work["_eda_parsed_date"] = date_series
+        elif pd.api.types.is_numeric_dtype(date_series):
+            # Hindari angka murni (mis. skor 1-5) terbaca sebagai nanosecond epoch 1970
+            work["_eda_parsed_date"] = pd.NaT
+        else:
+            work["_eda_parsed_date"] = pd.to_datetime(
+                date_series.astype(str),
+                errors="coerce",
+                format="mixed",
+            )
     else:
         work["_eda_parsed_date"] = pd.NaT
 
@@ -296,7 +303,9 @@ def analyze_text_length(work_df: pd.DataFrame) -> dict[str, Any]:
         return {"has_data": False}
 
     non_empty = work_df.loc[~work_df["_eda_is_empty_text"]]
-    target_df = non_empty if not non_empty.empty else work_df
+    if non_empty.empty:
+        return {"has_data": False}
+    target_df = non_empty
 
     chars = target_df["_eda_char_count"]
     words = target_df["_eda_word_count"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import streamlit as st
@@ -85,10 +86,11 @@ def render_dashboard_page() -> None:
                 elif available_sheets:
                     selected_sheet = available_sheets[0]
 
+            file_hash = hashlib.sha256(file_bytes).hexdigest()
             is_new_upload = (
                 not has_active_dataset()
+                or current_meta.get("file_hash") != file_hash
                 or current_meta.get("filename") != filename
-                or current_meta.get("file_size_bytes") != len(file_bytes)
                 or current_meta.get("sheet_name") != selected_sheet
             )
 
@@ -138,6 +140,7 @@ def render_dashboard_page() -> None:
     text_placeholder = "-- Pilih Kolom Teks Ulasan --"
     opt_placeholder = "-- Tidak Tersedia --"
 
+    ds_ver = meta.get("dataset_version", 0)
     col_sel1, col_sel2, col_sel3 = st.columns(3)
     with col_sel1:
         saved_text = mapping.get("text_col")
@@ -146,6 +149,7 @@ def render_dashboard_page() -> None:
             "Kolom Teks Ulasan",
             options=[text_placeholder] + all_cols,
             index=text_idx,
+            key=f"dash_text_col_{ds_ver}",
         )
         chosen_text = None if chosen_text_raw == text_placeholder else chosen_text_raw
 
@@ -158,6 +162,7 @@ def render_dashboard_page() -> None:
             "Kolom Rating (Opsional)",
             options=rating_opts,
             index=rating_idx,
+            key=f"dash_rating_col_{ds_ver}",
         )
         chosen_rating = None if chosen_rating_raw == opt_placeholder else chosen_rating_raw
 
@@ -170,6 +175,7 @@ def render_dashboard_page() -> None:
             "Kolom Tanggal Ulasan (Opsional)",
             options=date_opts,
             index=date_idx,
+            key=f"dash_date_col_{ds_ver}",
         )
         chosen_date = None if chosen_date_raw == opt_placeholder else chosen_date_raw
 
@@ -179,7 +185,7 @@ def render_dashboard_page() -> None:
         "date_col": chosen_date,
         "extra_cols": [],
     }
-    is_valid_map, _ = validate_column_mapping(df, chosen_text)
+    is_valid_map, map_msg = validate_column_mapping(df, chosen_text)
     st.session_state["mapping_confirmed"] = is_valid_map
 
     # D. Preview Dataset (seluruh baris dan kolom, dapat di-scroll vertikal & horizontal)
@@ -189,7 +195,7 @@ def render_dashboard_page() -> None:
     # E. Tombol Lanjut ke EDA
     st.markdown("")
     if not is_valid_map:
-        st.warning("Pilih kolom teks ulasan terlebih dahulu untuk mengaktifkan tombol Lanjut ke EDA.")
+        st.warning(f"{map_msg} Pilih kolom teks ulasan yang valid untuk mengaktifkan tombol Lanjut ke EDA.")
 
     _, col_btn, _ = st.columns([1.4, 1.2, 1.4])
     with col_btn:
