@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pickle
 import re
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,30 @@ MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 LDA_MODEL_PATH = MODELS_DIR / "lda_model.model"
 DICTIONARY_PATH = MODELS_DIR / "dictionary.dict"
 ASPECT_MAPPING_PATH = MODELS_DIR / "mapping_aspek.json"
+SVM_METADATA_PATH = MODELS_DIR / "svm_metadata.json"
+
+ASPECT_DEFINITIONS: tuple[dict[str, str], ...] = (
+    {
+        "code": "A1",
+        "name": "Penggunaan dan Fungsionalitas Aplikasi",
+        "default_file": "svm_A1.joblib",
+    },
+    {
+        "code": "A2",
+        "name": "Pengalaman Penggunaan dan Transaksi",
+        "default_file": "svm_A2.joblib",
+    },
+    {
+        "code": "A3",
+        "name": "Kualitas Produk dan Kepuasan Pengguna",
+        "default_file": "svm_A3.joblib",
+    },
+    {
+        "code": "A4",
+        "name": "Pengiriman dan Pemesanan Barang",
+        "default_file": "svm_A4.joblib",
+    },
+)
 
 PINK_PRIMARY = "#EC4899"
 PINK_DARK = "#BE185D"
@@ -428,43 +453,88 @@ def load_lda_resources() -> dict[str, Any]:
     return status
 
 
+def _patch_sklearn_compatibility(obj: Any) -> Any:
+    """Menjaga kompatibilitas estimator scikit-learn lintas versi (mis. 1.6.1 -> 1.9.x)."""
+    if hasattr(obj, "probability") and not hasattr(obj, "_effective_probability"):
+        obj._effective_probability = bool(getattr(obj, "probability", False))
+    return obj
+
+
 def _load_serialized_artifact(path: Path) -> Any:
     """Memuat objek model/vectorizer menggunakan joblib dengan fallback pickle."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            obj = joblib.load(path)
+        except Exception:
+            with path.open("rb") as fh:
+                obj = pickle.load(fh)
+    return _patch_sklearn_compatibility(obj)
+
+
+def _load_svm_metadata(metadata_path: Path | None) -> tuple[dict[str, Any], str | None]:
+    """Membaca svm_metadata.json jika tersedia."""
+    if metadata_path is None or not metadata_path.exists():
+        return {}, None
     try:
-        return joblib.load(path)
-    except Exception:
-        with path.open("rb") as fh:
-            return pickle.load(fh)
+        with metadata_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {}, f"Format `{metadata_path.name}` tidak valid."
+        return data, None
+    except Exception as exc:
+        return {}, f"Gagal membaca `{metadata_path.name}`: {exc}"
 
 
-def discover_sentiment_files(models_dir: Path = MODELS_DIR) -> dict[str, Path | None]:
-    """Mencari file model SVM dan TF-IDF vectorizer yang tersedia di folder models."""
-    if not models_dir.exists():
-        return {"svm_path": None, "vectorizer_path": None, "pipeline_path": None}
+def _resolve_aspect_specs(metadata: dict[str, Any]) -> list[dict[str, str]]:
+    """Menyusun spesifikasi aspek A1-A4 berdasarkan metadata atau konfigurasi default."""
+    meta_aspects = metadata.get("aspects") if isinstance(metadata.get("aspects"), dict) else {}
+    specs: list[dict[str, str]] = []
+    for base in ASPECT_DEFINITIONS:
+        code = base["code"]
+        meta_entry = meta_aspects.get(code) if isinstance(meta_aspects.get(code), dict) else {}
+        raw_label = str(meta_entry.get("label_column") or "").strip()
+        clean_name = raw_label
+        if raw_label.startswith(f"{code} - "):
+            clean_name = raw_label[len(f"{code} - ") :].strip()
+        specs.append(
+            {
+                "code": code,
+                "name": clean_name or base["name"],
+                "filename": str(meta_entry.get("model_file") or base["default_file"]),
+            }
+        )
+    return specs
+
+
+def discover_sentiment_files(models_dir: Path = MODELS_DIR) -> dict[str, Any]:
+    """Mencari file TF-IDF vectorizer, metadata SVM, dan keempat model SVM aspek (A1-A4)."""
+    base_dir = models_dir.resolve()
+    aspect_paths: dict[str, Path | None] = {item["code"]: None for item in ASPECT_DEFINITIONS}
+    if not base_dir.exists():
+        return {
+            "models_dir": base_dir,
+            "metadata_path": None,
+            "vectorizer_path": None,
+            "aspect_paths": aspect_paths,
+            "aspect_specs": _resolve_aspect_specs({}),
+        }
+
+    metadata_path = base_dir / "svm_metadata.json"
+    resolved_meta_path = metadata_path if metadata_path.is_file() else None
+    metadata, _ = _load_svm_metadata(resolved_meta_path)
+    aspect_specs = _resolve_aspect_specs(metadata)
 
     candidates = sorted(
         [
             p
-            for p in models_dir.iterdir()
+            for p in base_dir.iterdir()
             if p.is_file() and p.suffix.lower() in {".joblib", ".pkl"}
         ],
         key=lambda p: p.name.lower(),
     )
+    by_lower = {p.name.lower(): p for p in candidates}
 
-    svm_path: Path | None = None
-    vectorizer_path: Path | None = None
-    pipeline_path: Path | None = None
-
-    svm_priority = [
-        "svm_model.joblib",
-        "svm_model.pkl",
-        "model_svm.joblib",
-        "model_svm.pkl",
-        "best_svm.joblib",
-        "best_svm.pkl",
-        "svm.joblib",
-        "svm.pkl",
-    ]
     vec_priority = [
         "tfidf_vectorizer.joblib",
         "tfidf_vectorizer.pkl",
@@ -473,95 +543,73 @@ def discover_sentiment_files(models_dir: Path = MODELS_DIR) -> dict[str, Path | 
         "tfidf.joblib",
         "tfidf.pkl",
     ]
-    pipe_priority = [
-        "sentiment_pipeline.joblib",
-        "sentiment_pipeline.pkl",
-        "svm_pipeline.joblib",
-        "svm_pipeline.pkl",
-    ]
-
-    by_lower = {p.name.lower(): p for p in candidates}
-    for name in pipe_priority:
-        if name in by_lower:
-            pipeline_path = by_lower[name]
-            break
-
-    for name in svm_priority:
-        if name in by_lower:
-            svm_path = by_lower[name]
-            break
-
+    vectorizer_path: Path | None = None
     for name in vec_priority:
         if name in by_lower:
             vectorizer_path = by_lower[name]
             break
+    if vectorizer_path is None:
+        for p in candidates:
+            low = p.name.lower()
+            if "tfidf" in low or "vectorizer" in low:
+                vectorizer_path = p
+                break
 
-    for p in candidates:
-        low = p.name.lower()
-        if pipeline_path is None and "pipeline" in low:
-            pipeline_path = p
-        elif svm_path is None and "svm" in low:
-            svm_path = p
-        elif vectorizer_path is None and ("tfidf" in low or "vectorizer" in low):
-            vectorizer_path = p
+    for spec in aspect_specs:
+        code = spec["code"]
+        expected_name = spec["filename"]
+        candidate_names = [
+            expected_name.lower(),
+            f"svm_{code.lower()}.joblib",
+            f"svm_{code.lower()}.pkl",
+        ]
+        found: Path | None = None
+        for cname in candidate_names:
+            if cname in by_lower:
+                found = by_lower[cname]
+                break
+        if found is None:
+            for p in candidates:
+                low = p.name.lower()
+                if "svm" in low and code.lower() in low:
+                    found = p
+                    break
+        aspect_paths[code] = found
 
     return {
-        "svm_path": svm_path,
+        "models_dir": base_dir,
+        "metadata_path": resolved_meta_path,
         "vectorizer_path": vectorizer_path,
-        "pipeline_path": pipeline_path,
+        "aspect_paths": aspect_paths,
+        "aspect_specs": aspect_specs,
     }
 
 
 @st.cache_resource(show_spinner=False)
 def load_sentiment_resources() -> dict[str, Any]:
-    """Memuat model SVM terpilih dan TF-IDF vectorizer apabila file tersedia di models/."""
+    """Memuat TF-IDF vectorizer, metadata SVM, dan seluruh model SVM aspek A1-A4."""
     discovered = discover_sentiment_files(MODELS_DIR)
-    svm_path = discovered["svm_path"]
-    vectorizer_path = discovered["vectorizer_path"]
-    pipeline_path = discovered["pipeline_path"]
+    metadata_path: Path | None = discovered["metadata_path"]
+    vectorizer_path: Path | None = discovered["vectorizer_path"]
+    aspect_paths: dict[str, Path | None] = discovered["aspect_paths"]
+
+    metadata, meta_err = _load_svm_metadata(metadata_path)
+    aspect_specs = _resolve_aspect_specs(metadata)
 
     result: dict[str, Any] = {
         "ready": False,
-        "svm_available": False,
         "vectorizer_available": False,
-        "pipeline_available": False,
-        "svm_model": None,
         "vectorizer": None,
-        "pipeline": None,
-        "svm_filename": svm_path.name if svm_path else None,
-        "vectorizer_filename": vectorizer_path.name if vectorizer_path else None,
-        "pipeline_filename": pipeline_path.name if pipeline_path else None,
+        "vectorizer_filename": vectorizer_path.name if vectorizer_path else "tfidf_vectorizer.joblib",
+        "metadata_available": bool(metadata_path and not meta_err and metadata),
+        "metadata": metadata,
+        "aspect_models": {},
+        "missing_components": [],
         "errors": [],
     }
 
-    if pipeline_path is not None:
-        try:
-            pipe = _load_serialized_artifact(pipeline_path)
-            if hasattr(pipe, "predict"):
-                result["pipeline"] = pipe
-                result["pipeline_available"] = True
-                result["svm_available"] = True
-                result["vectorizer_available"] = True
-                result["ready"] = True
-                return result
-            result["errors"].append(
-                f"File `{pipeline_path.name}` tidak memiliki metode `.predict()`."
-            )
-        except Exception as exc:
-            result["errors"].append(f"Gagal memuat pipeline `{pipeline_path.name}`: {exc}")
-
-    if svm_path is not None:
-        try:
-            svm_obj = _load_serialized_artifact(svm_path)
-            if hasattr(svm_obj, "predict"):
-                result["svm_model"] = svm_obj
-                result["svm_available"] = True
-            else:
-                result["errors"].append(
-                    f"File `{svm_path.name}` tidak memiliki metode `.predict()`."
-                )
-        except Exception as exc:
-            result["errors"].append(f"Gagal memuat model SVM `{svm_path.name}`: {exc}")
+    if meta_err:
+        result["errors"].append(meta_err)
 
     if vectorizer_path is not None:
         try:
@@ -570,15 +618,65 @@ def load_sentiment_resources() -> dict[str, Any]:
                 result["vectorizer"] = vec_obj
                 result["vectorizer_available"] = True
             else:
-                result["errors"].append(
-                    f"File `{vectorizer_path.name}` tidak memiliki metode `.transform()`."
-                )
+                msg = f"File `{vectorizer_path.name}` tidak memiliki metode `.transform()`."
+                result["errors"].append(msg)
+                result["missing_components"].append(f"TF-IDF Vectorizer ({vectorizer_path.name})")
         except Exception as exc:
-            result["errors"].append(
-                f"Gagal memuat TF-IDF vectorizer `{vectorizer_path.name}`: {exc}"
-            )
+            msg = f"Gagal memuat TF-IDF vectorizer `{vectorizer_path.name}`: {exc}"
+            result["errors"].append(msg)
+            result["missing_components"].append(f"TF-IDF Vectorizer ({vectorizer_path.name})")
+    else:
+        result["errors"].append("File `models/tfidf_vectorizer.joblib` tidak ditemukan.")
+        result["missing_components"].append("TF-IDF Vectorizer (tfidf_vectorizer.joblib)")
 
-    result["ready"] = bool(result["svm_available"] and result["vectorizer_available"])
+    all_aspects_ready = True
+    for spec in aspect_specs:
+        code = spec["code"]
+        aspect_name = spec["name"]
+        expected_file = spec["filename"]
+        model_path = aspect_paths.get(code)
+
+        entry: dict[str, Any] = {
+            "code": code,
+            "name": aspect_name,
+            "filename": model_path.name if model_path else expected_file,
+            "available": False,
+            "model": None,
+            "classes": [],
+            "error": None,
+        }
+
+        if model_path is None:
+            err_msg = f"File `models/{expected_file}` untuk aspek {code} tidak ditemukan."
+            entry["error"] = err_msg
+            result["errors"].append(err_msg)
+            result["missing_components"].append(f"SVM {code} ({expected_file})")
+            all_aspects_ready = False
+        else:
+            try:
+                model_obj = _load_serialized_artifact(model_path)
+                if hasattr(model_obj, "predict"):
+                    entry["model"] = model_obj
+                    entry["available"] = True
+                    classes = getattr(model_obj, "classes_", None)
+                    if classes is not None:
+                        entry["classes"] = [str(c) for c in classes]
+                else:
+                    err_msg = f"File `{model_path.name}` untuk aspek {code} tidak memiliki metode `.predict()`."
+                    entry["error"] = err_msg
+                    result["errors"].append(err_msg)
+                    result["missing_components"].append(f"SVM {code} ({model_path.name})")
+                    all_aspects_ready = False
+            except Exception as exc:
+                err_msg = f"Gagal memuat model SVM `{model_path.name}` ({code}): {exc}"
+                entry["error"] = err_msg
+                result["errors"].append(err_msg)
+                result["missing_components"].append(f"SVM {code} ({model_path.name})")
+                all_aspects_ready = False
+
+        result["aspect_models"][code] = entry
+
+    result["ready"] = bool(result["vectorizer_available"] and all_aspects_ready)
     return result
 
 
@@ -663,114 +761,165 @@ def _format_sentiment_label(raw_pred: Any) -> str:
         return "Negatif"
     if low in {"2", "neu", "neutral", "netral"}:
         return "Netral"
+    if low == "none":
+        return "None"
     return text
 
 
-def predict_svm_sentiment(
-    preprocessed_text: str,
+def _describe_aspect_sentiment(sentiment_label: str) -> str:
+    """Memberikan keterangan singkat sesuai kelas sentimen aktual hasil prediksi SVM."""
+    descriptions = {
+        "Positif": "Ulasan mengekspresikan penilaian positif pada aspek ini.",
+        "Negatif": "Ulasan mengekspresikan keluhan atau sentimen negatif pada aspek ini.",
+        "Netral": "Ulasan bernada netral atau informatif pada aspek ini.",
+        "None": "Aspek ini tidak dibahas secara spesifik dalam ulasan.",
+    }
+    return descriptions.get(sentiment_label, f"Klasifikasi model SVM menghasilkan kelas {sentiment_label}.")
+
+
+def predict_svm_aspect_sentiments(
+    raw_text: str,
     sentiment_resources: dict[str, Any],
-    lda_prob_vector: list[float] | None = None,
 ) -> dict[str, Any]:
     """
-    Melakukan klasifikasi sentimen menggunakan model SVM terpilih dan TF-IDF vectorizer.
-    Apabila model SVM atau vectorizer belum tersedia, mengembalikan status tidak tersedia
-    tanpa membuat prediksi palsu.
+    Menjalankan klasifikasi sentimen 4 aspek (A1-A4) menggunakan TF-IDF vectorizer
+    dan model SVM 80:20 yang tersimpan di folder models/.
+    Input teks menggunakan teks ulasan asli agar sesuai dengan TF-IDF vectorizer hasil training.
     """
-    if not sentiment_resources.get("ready"):
-        missing: list[str] = []
-        if not sentiment_resources.get("svm_available"):
-            missing.append("Model SVM")
-        if not sentiment_resources.get("vectorizer_available"):
-            missing.append("TF-IDF Vectorizer")
+    aspect_models: dict[str, dict[str, Any]] = sentiment_resources.get("aspect_models") or {}
+    summary_counts: dict[str, int] = {
+        "Positif": 0,
+        "Negatif": 0,
+        "Netral": 0,
+        "None": 0,
+    }
+
+    text = str(raw_text or "").strip()
+    if not text:
         return {
-            "available": False,
+            "available": bool(sentiment_resources.get("vectorizer_available")),
+            "ready": bool(sentiment_resources.get("ready")),
             "success": False,
-            "missing_components": missing,
-            "message": (
-                "Fitur prediksi sentimen belum dapat digunakan karena "
-                + " dan ".join(missing)
-                + " belum tersedia di folder `models/`."
-            ),
+            "no_vocab_match": False,
+            "message": "Teks ulasan kosong sehingga sentimen SVM tidak dapat diklasifikasikan.",
+            "aspect_results": {},
+            "summary_counts": summary_counts,
         }
 
-    if not preprocessed_text.strip():
+    vectorizer = sentiment_resources.get("vectorizer")
+    if not sentiment_resources.get("vectorizer_available") or vectorizer is None:
         return {
-            "available": True,
+            "available": False,
+            "ready": False,
             "success": False,
-            "message": "Teks hasil preprocessing kosong sehingga sentimen tidak dapat diklasifikasikan.",
+            "no_vocab_match": False,
+            "message": (
+                "TF-IDF vectorizer belum tersedia atau gagal dimuat dari folder `models/`, "
+                "sehingga klasifikasi sentimen SVM tidak dapat dijalankan."
+            ),
+            "aspect_results": {},
+            "summary_counts": summary_counts,
         }
 
     try:
-        if sentiment_resources.get("pipeline_available") and sentiment_resources.get("pipeline") is not None:
-            model = sentiment_resources["pipeline"]
-            features = [preprocessed_text]
-            used_source = str(sentiment_resources.get("pipeline_filename"))
-        else:
-            vectorizer = sentiment_resources["vectorizer"]
-            model = sentiment_resources["svm_model"]
-            x_tfidf = vectorizer.transform([preprocessed_text])
-            if getattr(x_tfidf, "nnz", 1) == 0:
-                return {
-                    "available": True,
-                    "success": False,
-                    "message": (
-                        "Tidak ada kata pada ulasan yang cocok dengan kosakata TF-IDF vectorizer, "
-                        "sehingga klasifikasi sentimen tidak dapat ditentukan."
-                    ),
-                }
-            n_expected = getattr(model, "n_features_in_", None)
-            if (
-                n_expected is not None
-                and lda_prob_vector is not None
-                and x_tfidf.shape[1] + len(lda_prob_vector) == n_expected
-            ):
-                from scipy.sparse import csr_matrix, hstack
-
-                x_lda = csr_matrix(np.array([lda_prob_vector], dtype=float))
-                features = hstack([x_tfidf, x_lda])
-            else:
-                features = x_tfidf
-            used_source = (
-                f"{sentiment_resources.get('svm_filename')} + "
-                f"{sentiment_resources.get('vectorizer_filename')}"
-            )
-
-        raw_pred = model.predict(features)[0]
-        sentiment_label = _format_sentiment_label(raw_pred)
-
-        confidence: float | None = None
-        if hasattr(model, "predict_proba"):
-            try:
-                probs = model.predict_proba(features)[0]
-                confidence = float(np.max(probs))
-            except Exception:
-                confidence = None
-
-        decision_score: float | None = None
-        if confidence is None and hasattr(model, "decision_function"):
-            try:
-                dec = model.decision_function(features)
-                val = np.asarray(dec).ravel()
-                if val.size > 0:
-                    decision_score = float(np.max(np.abs(val)))
-            except Exception:
-                decision_score = None
-
-        return {
-            "available": True,
-            "success": True,
-            "raw_prediction": raw_pred,
-            "sentiment": sentiment_label,
-            "confidence": confidence,
-            "decision_score": decision_score,
-            "model_source": used_source,
-        }
+        x_tfidf = vectorizer.transform([text])
     except Exception as exc:
         return {
-            "available": True,
+            "available": False,
+            "ready": bool(sentiment_resources.get("ready")),
             "success": False,
-            "message": f"Gagal menjalankan prediksi model SVM: {exc}",
+            "no_vocab_match": False,
+            "message": f"Gagal mentransformasikan teks dengan TF-IDF vectorizer: {exc}",
+            "aspect_results": {},
+            "summary_counts": summary_counts,
         }
+
+    matched_features = int(getattr(x_tfidf, "nnz", 0))
+    if matched_features == 0:
+        return {
+            "available": True,
+            "ready": bool(sentiment_resources.get("ready")),
+            "success": False,
+            "no_vocab_match": True,
+            "matched_features": 0,
+            "message": (
+                "Tidak ada kata atau n-gram pada ulasan yang cocok dengan kosakata TF-IDF vectorizer, "
+                "sehingga klasifikasi sentimen SVM tidak dapat ditentukan."
+            ),
+            "aspect_results": {},
+            "summary_counts": summary_counts,
+        }
+
+    aspect_results: dict[str, dict[str, Any]] = {}
+    any_success = False
+
+    for base in ASPECT_DEFINITIONS:
+        code = base["code"]
+        info = aspect_models.get(code, {})
+        aspect_name = str(info.get("name") or base["name"])
+        model = info.get("model")
+
+        if not info.get("available") or model is None:
+            aspect_results[code] = {
+                "code": code,
+                "name": aspect_name,
+                "filename": info.get("filename") or base["default_file"],
+                "available": False,
+                "success": False,
+                "sentiment": None,
+                "description": info.get("error") or f"Model SVM {code} belum tersedia.",
+                "confidence": None,
+            }
+            continue
+
+        try:
+            raw_pred = model.predict(x_tfidf)[0]
+            sentiment_label = _format_sentiment_label(raw_pred)
+
+            confidence: float | None = None
+            if getattr(model, "probability", False) and hasattr(model, "predict_proba"):
+                try:
+                    probs = model.predict_proba(x_tfidf)[0]
+                    confidence = float(np.max(probs))
+                except Exception:
+                    confidence = None
+
+            if sentiment_label in summary_counts:
+                summary_counts[sentiment_label] += 1
+
+            any_success = True
+            aspect_results[code] = {
+                "code": code,
+                "name": aspect_name,
+                "filename": info.get("filename") or base["default_file"],
+                "available": True,
+                "success": True,
+                "raw_prediction": raw_pred,
+                "sentiment": sentiment_label,
+                "description": _describe_aspect_sentiment(sentiment_label),
+                "confidence": confidence,
+            }
+        except Exception as exc:
+            aspect_results[code] = {
+                "code": code,
+                "name": aspect_name,
+                "filename": info.get("filename") or base["default_file"],
+                "available": True,
+                "success": False,
+                "sentiment": None,
+                "description": f"Gagal menjalankan prediksi pada model {code}: {exc}",
+                "confidence": None,
+            }
+
+    return {
+        "available": True,
+        "ready": bool(sentiment_resources.get("ready")),
+        "success": any_success,
+        "no_vocab_match": False,
+        "matched_features": matched_features,
+        "aspect_results": aspect_results,
+        "summary_counts": summary_counts,
+    }
 
 
 def build_aspect_probability_chart(topics_df: pd.DataFrame) -> Any:

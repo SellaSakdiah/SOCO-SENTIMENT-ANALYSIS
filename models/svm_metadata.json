@@ -1,0 +1,64 @@
+{
+    "model_name": "Support Vector Machine",
+    "scenario": "80:20",
+    "text_column": "Review Text",
+    "training_samples": 1580,
+    "testing_samples": 395,
+    "vectorizer": {
+        "max_features": 5000,
+        "ngram_range": [
+            1,
+            2
+        ],
+        "lowercase": true
+    },
+    "classifier": {
+        "type": "SVC",
+        "kernel": "linear",
+        "C": 1
+    },
+    "feature_count": 5000,
+    "sklearn_version": "1.6.1",
+    "aspects": {
+        "A1": {
+            "label_column": "A1 - Penggunaan dan Fungsionalitas Aplikasi",
+            "model_file": "svm_A1.joblib",
+            "classes": [
+                "negatif",
+                "netral",
+                "none",
+                "positif"
+            ]
+        },
+        "A2": {
+            "label_column": "A2 - Pengalaman Penggunaan dan Transaksi",
+            "model_file": "svm_A2.joblib",
+            "classes": [
+                "negatif",
+                "netral",
+                "none",
+                "positif"
+            ]
+        },
+        "A3": {
+            "label_column": "A3 - Kualitas Produk dan Kepuasan Pengguna",
+            "model_file": "svm_A3.joblib",
+            "classes": [
+                "negatif",
+                "netral",
+                "none",
+                "positif"
+            ]
+        },
+        "A4": {
+            "label_column": "A4 - Pengiriman dan Pemesanan Barang",
+            "model_file": "svm_A4.joblib",
+            "classes": [
+                "negatif",
+                "netral",
+                "none",
+                "positif"
+            ]
+        }
+    }
+}
