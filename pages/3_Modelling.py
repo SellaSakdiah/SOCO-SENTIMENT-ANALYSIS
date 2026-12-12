@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from modules.data_loader import init_session_state
+from modules.preprocessing import preprocess_review
 from modules.modelling import (
     ASPECT_DEFINITIONS,
     build_aspect_probability_chart,
