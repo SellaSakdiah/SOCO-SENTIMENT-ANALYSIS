@@ -1,6 +1,4 @@
 
-"""Entrypoint utama dan halaman Dashboard untuk SOCO Sentiment Analytics."""
-
 from __future__ import annotations
 
 import hashlib
